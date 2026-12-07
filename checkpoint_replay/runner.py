@@ -3,8 +3,8 @@
 Fresh run:   run(log_path)
 Resume:      run(log_path, resume=True)  -- fsck, drop torn tail, restore the
              latest checkpoint snapshot, continue from the next seq. A tool
-             whose result is already logged is never re-executed: the snapshot
-             already includes its applied result, so the loop just continues.
+             whose result is already logged is never re-executed. Recovery
+             applies recorded results after the checkpoint.
 """
 import argparse
 import json
@@ -40,8 +40,12 @@ def store_from_log(path):
     Only pairs with a logged result count: a step with no result never
     completed, so its intent must not leak into recovered state.
     """
+    return _store_from_records(logmod.iter_records(path))
+
+
+def _store_from_records(records):
     store = {}
-    for step, _result in logmod.iter_pairs(logmod.iter_records(path)):
+    for step, _result in logmod.iter_pairs(records):
         if step["tool"] != "kv":
             continue
         args = step["args"]
@@ -52,56 +56,24 @@ def store_from_log(path):
     return store
 
 
-def _truncate_to_valid_prefix(path):
-    """Cut the file back to the last complete record.
-
-    Drops a torn tail line (partial JSON from a SIGKILL mid-write) and a
-    trailing step with no result (write-ahead intent that never completed).
-    Truncating to a valid prefix is standard WAL recovery.
-    """
-    with open(path) as f:
-        content = f.read()
-    lines = content.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    parsed = []
-    for line in lines:
-        try:
-            parsed.append(json.loads(line))
-        except ValueError:
-            parsed.append(None)
-    cut = len(parsed)
-    while cut > 0 and parsed[cut - 1] is None:
-        cut -= 1  # torn tail
-    if cut > 0 and parsed[cut - 1]["type"] == "step":
-        cut -= 1  # orphan step: intent logged, result never landed
-    with open(path, "w") as f:
-        for line in lines[:cut]:
-            f.write(line + "\n")
-    return [r for r in parsed[:cut]]
-
-
-def _recover(log_path):
-    records = _truncate_to_valid_prefix(log_path)
-    problems = logmod.fsck(log_path)
-    if problems:
-        raise RuntimeError("cannot resume, log failed fsck: " + "; ".join(problems))
-    return records
-
-
 def run(log_path, resume=False, checkpoint_every=DEFAULT_CHECKPOINT_EVERY,
         slow=False, fixtures_dir=None):
     fixtures_dir = os.path.abspath(fixtures_dir or _default_fixtures_dir())
     records = []
-    if resume and os.path.exists(log_path) and os.path.getsize(log_path) > 0:
-        records = _recover(log_path)
+    truncate_at = None
+    needs_delimiter = False
+    if resume and os.path.exists(log_path):
+        records, truncate_at, needs_delimiter = logmod.recovery_prefix(log_path)
 
-    elog = logmod.EventLog(log_path)
     if records:
         print("RESUME from seq %d (%d records)"
               % (records[-1]["seq"], len(records)), flush=True)
         ckpts = [r for r in records if r["type"] == "checkpoint"]
         state = ckpts[-1]["snapshot"] if ckpts else agent.initial_state()
+        if (type(state.get("pc")) is not int or not 0 <= state["pc"] <= agent.NSTEPS
+                or not isinstance(state.get("scratch"), dict)
+                or not isinstance(state.get("rng_state"), list)):
+            raise RuntimeError("cannot resume, invalid agent checkpoint state")
         # The log tail may hold completed results beyond the latest
         # checkpoint. Apply them forward with RECORDED outputs (never call
         # tools) so state matches the log; otherwise we would re-execute
@@ -111,24 +83,25 @@ def run(log_path, resume=False, checkpoint_every=DEFAULT_CHECKPOINT_EVERY,
                 r for r in records if r["seq"] > ckpt_seq):
             state = agent.apply(state, step["tool"], step["args"],
                                 result["output"])
+        store = _store_from_records(records)
         if records[-1]["type"] == "done":
-            elog.close()
             print("log already complete, nothing to do", flush=True)
-            return {"state": state, "kv": store_from_log(log_path),
+            return {"state": state, "kv": store,
                     "actions": [], "steps": 0}
         seq = records[-1]["seq"] + 1
         step_count = sum(1 for r in records if r["type"] == "step")
-        store = store_from_log(log_path)
     else:
         state = agent.initial_state()
         seq = 0
         step_count = 0
         store = {}
     state["scratch"]["fixtures_dir"] = fixtures_dir
+    tool, args = agent.next_action(state)
+    logmod.repair_tail(log_path, truncate_at, needs_delimiter)
+    elog = logmod.EventLog(log_path)
     actions = []
 
     while True:
-        tool, args = agent.next_action(state)
         if tool == "DONE":
             break
         elog.append({"type": "step", "seq": seq, "tool": tool,
@@ -142,7 +115,8 @@ def run(log_path, resume=False, checkpoint_every=DEFAULT_CHECKPOINT_EVERY,
         step_count += 1
         print("STEP %d %s %s" % (step_count, tool, json.dumps(args, sort_keys=True)),
               flush=True)
-        if step_count % checkpoint_every == 0 and agent.next_action(state)[0] != "DONE":
+        tool, args = agent.next_action(state)
+        if step_count % checkpoint_every == 0 and tool != "DONE":
             elog.append({"type": "checkpoint", "seq": seq, "snapshot": state})
             print("CHECKPOINT seq=%d" % seq, flush=True)
             seq += 1

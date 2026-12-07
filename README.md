@@ -22,9 +22,16 @@ it, against mock tools (a key-value store, a calculator, a file search):
 The core trick is old: **write-ahead logging**. Every intended tool call is
 appended to a JSONL log (with `fsync`) *before* the tool runs; every result
 is appended after. A checkpoint is a snapshot of agent state. Recovery is
-mechanical: truncate any torn tail, load the latest checkpoint, apply forward
-any logged results past the checkpoint, and continue. A tool whose result is
-already logged is never re-executed.
+single-writer: validate the retained log before truncating an incomplete final
+JSON fragment or a trailing intent without a result. Resume preserves complete
+records even if the last newline is missing, and leaves rejected logs and
+completed runs untouched. It restores the latest checkpoint and applies
+recorded results before continuing.
+
+The mock tools keep their effects in runner-owned state. An external call can
+finish before its result is durably logged, so resume can issue that call
+again. Use an idempotency key or reconcile the external outcome before retrying
+a call with side effects.
 
 ## Try it
 
@@ -38,11 +45,12 @@ python3 scripts/print_trace.py       # the sample trace quoted below
 ## Verified results (locally run, self-reported)
 
 - Real kill -9 crash demo: process SIGKILLed mid-run, resumed from the
-  checkpoint, final state byte-identical to an uninterrupted run (20/20
-  tool steps, no tool call re-executed).
+  checkpoint, and reached the same final state and action sequence as the
+  uninterrupted run (20/20 mock tool steps).
 - Deterministic replay: re-executing a finished run from its trace returns
   recorded tool outputs and asserts an identical action sequence.
-- Tests: 14/14 green (`python3 -m pytest tests/ -q`), standard library only.
+- Tests cover log validation, tail recovery, checkpoint restoration and replay
+  (`python3 -m pytest tests/ -q`).
 
 ## Layout
 
